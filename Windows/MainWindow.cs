@@ -8,8 +8,6 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
-using LLib.GameUI;
-using LLib.ImGui;
 using Squadronista.Solver;
 using System;
 using System.Collections.Generic;
@@ -22,30 +20,27 @@ using System.Threading.Tasks;
 #nullable enable
 namespace Squadronista.Windows;
 
-internal sealed class MainWindow : LWindow, IDisposable
+internal sealed class MainWindow : Window, IDisposable
 {
     private readonly SquadronistaPlugin _plugin;
     private readonly IPluginLog _pluginLog;
     private readonly IAddonLifecycle _addonLifecycle;
-    private readonly IGameGui _gameGui;
 
     public MainWindow(
         SquadronistaPlugin plugin,
         IPluginLog pluginLog,
-        IAddonLifecycle addonLifecycle,
-        IGameGui gameGui)
+        IAddonLifecycle addonLifecycle)
         : base("Squadronista##SquadronistaMainWindow")
     {
         _plugin = plugin;
         _pluginLog = pluginLog;
         _addonLifecycle = addonLifecycle;
-        _gameGui = gameGui;
         
         Position = new Vector2(100f, 100f);
         PositionCondition = ImGuiCond.FirstUseEver;
         Flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
         
-        SizeConstraints = new Window.WindowSizeConstraints
+        SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = new Vector2(150f, 50f),
             MaximumSize = new Vector2(9999f, 9999f)
@@ -62,12 +57,9 @@ internal sealed class MainWindow : LWindow, IDisposable
         _pluginLog.Information("Opening GC member list...");
         
         var atkValues = stackalloc AtkValue[6];
-        atkValues[0] = new AtkValue { Type = FFXIVClientStructs.FFXIV.Component.GUI.ValueType.Int, Int = 13 };
-        atkValues[1] = new AtkValue { Type = FFXIVClientStructs.FFXIV.Component.GUI.ValueType.Int, Int = 0 };
-        atkValues[2] = new AtkValue { Type = FFXIVClientStructs.FFXIV.Component.GUI.ValueType.Int, Int = 0 };
-        atkValues[3] = new AtkValue { Type = FFXIVClientStructs.FFXIV.Component.GUI.ValueType.Int, Int = 0 };
-        atkValues[4] = new AtkValue { Type = FFXIVClientStructs.FFXIV.Component.GUI.ValueType.Int, Int = 0 };
-        atkValues[5] = new AtkValue { Type = FFXIVClientStructs.FFXIV.Component.GUI.ValueType.Int, Int = 0 };
+        atkValues[0] = new AtkValue { Type = AtkValueType.Int, Int = 13 };
+        for (var i = 1; i < 6; i++)
+            atkValues[i] = new AtkValue { Type = AtkValueType.Int, Int = 0 };
         
         var addon = (AddonGcArmyExpedition*)args.Addon.Address;
         addon->AtkUnitBase.FireCallback(6U, atkValues, false);
@@ -80,17 +72,13 @@ internal sealed class MainWindow : LWindow, IDisposable
         var unitBase = (AtkUnitBase*)args.Addon.Address;
         short x = 0, y = 0;
         unitBase->GetPosition(&x, &y);
-        short width = 0, height = 0;
+        ushort width = 0, height = 0;
         unitBase->GetSize(&width, &height, true);
-        x += width;
-        
-        if (Position.HasValue && (short)Position.Value.X == x && (short)Position.Value.Y == y)
-            return;
-            
-        Position = new Vector2(x, y);
+        PositionCondition = ImGuiCond.Always;
+        Position = new Vector2(x + width, y);
     }
 
-    public override unsafe void DrawContent()
+    public override unsafe void Draw()
     {
         var agentExpedition = AgentGcArmyExpedition.Instance();
         if (agentExpedition == null || agentExpedition->SelectedRow >= _plugin.AvailableMissions.Count)
@@ -127,7 +115,7 @@ internal sealed class MainWindow : LWindow, IDisposable
         var task = missionResults.TaskResult;
         if (task != null && task.IsCompletedSuccessfully())
         {
-            DrawCalculationResult(state, missionResults, task.Result);
+            DrawCalculationResult(state.Bonus, missionResults, task.Result);
         }
         else if (task != null && !task.IsCompleted)
         {
@@ -139,72 +127,26 @@ internal sealed class MainWindow : LWindow, IDisposable
         }
     }
 
-    private static void DrawCalculationResult(SquadronState state, SquadronistaPlugin.MissionResults missionResults, SquadronSolver.CalculationResults calculationResults)
+    private static void DrawCalculationResult(BonusAttributes bonus, SquadronistaPlugin.MissionResults missionResults, SquadronSolver.CalculationResults calculationResults)
     {
-        if (calculationResults.Results.Count == 0)
+        var bestResult = calculationResults.Results.FirstOrDefault();
+        if (bestResult == null)
         {
-            ImGui.TextColored(ImGuiColors.DalamudRed, "No viable members.");
+            ImGui.TextColored(ImGuiColors.DalamudRed, $"No lineup meets the requirements within {SquadronSolver.MaxTrainingSteps} training sessions.");
             return;
         }
 
-        // Find the best result (prefer no training, then minimal training)
-        SquadronSolver.CalculationResult? bestResult = null;
-        foreach (var result in calculationResults.Results.Where(x => x.Members.Count == 4))
-        {
-            if (result.Trainings.All(t => t == null))
-            {
-                bestResult = result;
-                break;
-            }
-        }
+        var totalPhysical = bestResult.PhysicalAbility;
+        var totalMental = bestResult.MentalAbility;
+        var totalTactical = bestResult.TacticalAbility;
 
-        if (bestResult == null)
-        {
-            foreach (var result in calculationResults.Results.Where(x => x.Members.Count == 4))
-            {
-                if (result.Trainings.Count(t => t != null) <= 2)
-                {
-                    bestResult = result;
-                    break;
-                }
-            }
-        }
-
-        if (bestResult == null)
-        {
-            ImGui.TextColored(ImGuiColors.DalamudRed, "No good solution found.");
-            return;
-        }
-
-        // Calculate totals
-        var totalPhysical = bestResult.Members.Sum(m => m.PhysicalAbility);
-        var totalMental = bestResult.Members.Sum(m => m.MentalAbility);
-        var totalTactical = bestResult.Members.Sum(m => m.TacticalAbility);
-
-        if (state.Bonus != null)
-        {
-            totalPhysical += state.Bonus.PhysicalAbility;
-            totalMental += state.Bonus.MentalAbility;
-            totalTactical += state.Bonus.TacticalAbility;
-        }
-
-        // Calculate success rate
-        var successRate = CalculateSuccessRate(
-            totalPhysical, totalMental, totalTactical,
-            missionResults.MissionAttributes.PhysicalAbility,
-            missionResults.MissionAttributes.MentalAbility,
-            missionResults.MissionAttributes.TacticalAbility,
-            bestResult.MatchingAttributes);
-
-        // Display success rate with color
-        var rateColor = successRate >= 100 ? ImGuiColors.HealerGreen : 
-                       successRate >= 80 ? ImGuiColors.DalamudYellow : 
-                       ImGuiColors.DalamudRed;
-        ImGui.TextColored(rateColor, $"{successRate}%%");
+        var successRate = bestResult.ToSuccessProbability();
+        var rateColor = successRate == 100 ? ImGuiColors.HealerGreen : ImGuiColors.DalamudYellow;
+        ImGui.TextColored(rateColor, $"{successRate}%");
         ImGui.SameLine();
         
         // Display training status
-        var trainingCount = bestResult.Trainings.Count(t => t != null);
+        var trainingCount = bestResult.Trainings.Count;
         if (trainingCount == 0)
         {
             ImGui.Text("no training");
@@ -215,13 +157,20 @@ internal sealed class MainWindow : LWindow, IDisposable
         }
 
         // Display squad members header
-        ImGui.Text("Squadron Members (Lv35)");
+        if (missionResults.Affinities.Count > 0)
+        {
+            ImGui.Text($"Mission affinity: {string.Join(", ", missionResults.Affinities.Select(a => a.Name))}");
+            string hits = bestResult.AffinityHits.Count == 0 ? "None" : string.Join(", ", bestResult.AffinityHits.Select(a => a.Name));
+            ImGui.Text($"Matched ({bestResult.AffinityHits.Count}/{missionResults.Affinities.Count}): {hits}");
+        }
+
+        ImGui.Text($"Squadron Members (total level {bestResult.TotalLevel})");
 
         // Display each member with their individual stats
         foreach (var member in bestResult.Members)
         {
             ImGui.Indent();
-            ImGui.TextColored(ImGuiColors.HealerGreen, member.Name);
+            ImGui.TextColored(ImGuiColors.HealerGreen, $"{member.Name} Lv{member.Level}");
             
             // Display member's individual stats in smaller text
             ImGui.SameLine();
@@ -229,15 +178,27 @@ internal sealed class MainWindow : LWindow, IDisposable
             ImGui.Unindent();
         }
 
+        if (bestResult.ActiveTraits.Count > 0)
+        {
+            ImGui.Spacing();
+            ImGui.Text("Active chemistry");
+            foreach (var active in bestResult.ActiveTraits)
+            {
+                string condition = active.Enhanced ? "Mission affinity" : active.Trait.ConditionName;
+                ImGui.TextWrapped($"{active.Member.Name}: {active.Trait.Describe(active.Value, active.Chance)} [{condition}]");
+            }
+        }
+
         // Display trainings if any
         if (trainingCount > 0)
         {
             ImGui.Spacing();
-            foreach (var training in bestResult.Trainings.Where(t => t != null))
+            ImGui.Text($"Squadron bonus ({bonus.Total}/{bonus.Cap}): {bonus}");
+            for (int i = 0; i < trainingCount; i++)
             {
-                ImGui.Indent();
-                ImGui.TextColored(ImGuiColors.DalamudYellow, training!.Name);
-                ImGui.Unindent();
+                var training = bestResult.Trainings[i];
+                bonus = bonus.ApplyTraining(training);
+                ImGui.TextColored(ImGuiColors.DalamudYellow, $"{i + 1}. {training.Name}  ->  {bonus} ({bonus.Total}/{bonus.Cap})");
             }
         }
 
@@ -260,29 +221,6 @@ internal sealed class MainWindow : LWindow, IDisposable
         ImGui.Text(" / ");
         ImGui.SameLine();
         ImGui.TextColored(tactColor, totalTactical.ToString());
-    }
-
-    private static int CalculateSuccessRate(int physicalTotal, int mentalTotal, int tacticalTotal,
-                                     int physicalReq, int mentalReq, int tacticalReq,
-                                     int matchingAttributes)
-    {
-        int matchCount = 0;
-        if (physicalTotal >= physicalReq) matchCount++;
-        if (mentalTotal >= mentalReq) matchCount++;
-        if (tacticalTotal >= tacticalReq) matchCount++;
-        
-        if (matchCount >= matchingAttributes)
-        {
-            // Calculate bonus based on how much we exceed requirements
-            var physicalBonus = Math.Max(0, physicalTotal - physicalReq);
-            var mentalBonus = Math.Max(0, mentalTotal - mentalReq);
-            var tacticalBonus = Math.Max(0, tacticalTotal - tacticalReq);
-            var totalBonus = physicalBonus + mentalBonus + tacticalBonus;
-            
-            return Math.Min(100, 60 + (totalBonus / 3));
-        }
-        
-        return 50; // Base rate if requirements not met
     }
 
     public void Dispose()

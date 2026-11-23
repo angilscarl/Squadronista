@@ -1,6 +1,4 @@
 using Dalamud.Plugin.Services;
-using ECommons;
-using ECommons.Logging;
 using Lumina.Excel.Sheets;
 using System;
 using System.Collections.Generic;
@@ -16,6 +14,7 @@ public sealed record SquadronMember
     public required uint ClassJob { get; init; }
     public required Race Race { get; init; }
     public required uint Experience { get; init; }
+    public SquadronChemistry? Chemistry { get; init; }
     public int PhysicalAbility { get; init; }
     public int MentalAbility { get; init; }
     public int TacticalAbility { get; init; }
@@ -35,23 +34,21 @@ public sealed record SquadronMember
 
     public SquadronMember CalculateGrowth(IDataManager dataManager, uint classJob, uint experience, byte physicalAbility, byte mentalAbility, byte tacticalAbility)
     {
-        //PluginLog.Information($"Begin CalculateGrowth");
         var growthSheet = dataManager.GetExcelSheet<GcArmyMemberGrow>();
         if (growthSheet == null)
             return this;
 
-        var growthData = growthSheet.FirstOrNull(x => x.ClassJob.RowId == classJob);
-        if (growthData == null || !growthData.HasValue)
+        var growthData = growthSheet.Where(x => x.ClassJob.RowId == classJob)
+            .Select(x => (GcArmyMemberGrow?)x).FirstOrDefault();
+        if (growthData is not { } growth)
             return this;
 
         var paramsList = new List<(byte, byte, byte)>();
-        var growth = growthData.Value;
         foreach (var memberParam in growth.MemberParams)
         {
             paramsList.Add((memberParam.Physical, memberParam.Mental, memberParam.Tactical));
         }
         paramsList.Add((growth.Unknown1, growth.Unknown2, growth.Unknown3));
-        //PluginLog.Information($"{(growth.Unknown1, growth.Unknown2, growth.Unknown3)}");
 
         return this with
         {

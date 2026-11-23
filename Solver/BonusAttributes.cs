@@ -7,52 +7,53 @@ public sealed class BonusAttributes : Attributes, IEquatable<BonusAttributes>
 {
     public required int Cap { get; init; }
 
+    public int Total => PhysicalAbility + MentalAbility + TacticalAbility;
+
     public BonusAttributes ApplyTraining(Training training)
     {
-        if (PhysicalAbility + MentalAbility + TacticalAbility == Cap)
+        int[] gains = [training.PhysicalGained, training.MentalGained, training.TacticalGained];
+        int gain = gains[0] + gains[1] + gains[2];
+        if (gain == 0)
+            return this;
+
+        int transfer = Math.Max(0, gain - Math.Max(0, Cap - Total));
+        int[] stats = [PhysicalAbility, MentalAbility, TacticalAbility];
+        int donors = (gains[0] == 0 ? 1 : 0) + (gains[1] == 0 ? 1 : 0) + (gains[2] == 0 ? 1 : 0);
+        if (transfer > 0)
         {
-            int cappedPhysicalGained = training.CappedPhysicalGained;
-            int cappedMentalGained = training.CappedMentalGained;
-            int cappedTacticalGained = training.CappedTacticalGained;
-            int num1 = PhysicalAbility + cappedPhysicalGained;
-            int num2 = MentalAbility + cappedMentalGained;
-            int num3 = TacticalAbility + cappedTacticalGained;
-            Fix(ref num1, cappedPhysicalGained, ref num2, cappedMentalGained, ref num3, cappedTacticalGained);
-            Fix(ref num2, cappedMentalGained, ref num1, cappedPhysicalGained, ref num3, cappedTacticalGained);
-            Fix(ref num3, cappedTacticalGained, ref num1, cappedPhysicalGained, ref num2, cappedMentalGained);
-            
-            return new BonusAttributes
+            int remaining = transfer;
+            for (int i = 0; i < stats.Length; i++)
             {
-                PhysicalAbility = num1,
-                MentalAbility = num2,
-                TacticalAbility = num3,
-                Cap = Cap
-            };
+                if (gains[i] != 0)
+                    continue;
+
+                int deduction = Math.Min(stats[i], transfer / donors);
+                stats[i] -= deduction;
+                remaining -= deduction;
+            }
+
+            // If one donor runs out, take the remaining points from the other donor.
+            for (int i = 0; i < stats.Length && remaining > 0; i++)
+            {
+                if (gains[i] != 0)
+                    continue;
+
+                int deduction = Math.Min(stats[i], remaining);
+                stats[i] -= deduction;
+                remaining -= deduction;
+            }
+
+            if (remaining > 0)
+                return this;
         }
-        
+
         return new BonusAttributes
         {
-            PhysicalAbility = PhysicalAbility + training.PhysicalGained,
-            MentalAbility = MentalAbility + training.MentalGained,
-            TacticalAbility = TacticalAbility + training.TacticalGained,
-            Cap = Cap + training.PhysicalGained + training.MentalGained + training.TacticalGained
+            PhysicalAbility = stats[0] + gains[0],
+            MentalAbility = stats[1] + gains[1],
+            TacticalAbility = stats[2] + gains[2],
+            Cap = Cap
         };
-    }
-
-    private static void Fix(
-        ref int mainStat,
-        int mainGained,
-        ref int otherStatA,
-        int otherGainedA,
-        ref int otherStatB,
-        int otherGainedB)
-    {
-        if (mainGained <= 0 || mainStat <= 0)
-            return;
-        mainStat = 0;
-        int num = Math.Abs(mainGained) / 2;
-        otherStatA += otherGainedA >= 0 ? num : -num;
-        otherStatB += otherGainedB >= 0 ? (Math.Abs(mainGained) - num) : -(Math.Abs(mainGained) - num);
     }
 
     public bool Equals(BonusAttributes? other)

@@ -2,11 +2,8 @@ using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
-using Dalamud.Memory;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
-using ECommons;
-using ECommons.ExcelServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -17,7 +14,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using ValueType = FFXIVClientStructs.FFXIV.Component.GUI.ValueType;
 
 #nullable enable
 namespace Squadronista;
@@ -34,15 +30,14 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     private readonly IGameGui _gameGui;
     private readonly IReadOnlyList<SquadronMission> _allMissions;
     private readonly MainWindow _mainWindow;
+    private readonly Dictionary<string, MissionAffinity> _affinities = new(StringComparer.OrdinalIgnoreCase);
 
     public string Name => "Squadronista";
     public IReadOnlyList<Training> Trainings { get; }
     public List<SquadronMission> AvailableMissions { get; private set; } = new();
     public MissionResults? CurrentSquadronMissionResults { get; private set; }
     private SquadronState? _squadronState;
-    private int _lastSelectedMissionRow = -1;
-    private bool _waitingForCorrectRequiredAttrs;
-    private int _waitingMissionId = -1;
+    private (int Tab, int Row, int MissionId)? _lastMissionSelection;
 
     public SquadronistaPlugin(
         IDalamudPluginInterface pluginInterface,
@@ -56,7 +51,6 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         if (dataManager == null)
             throw new ArgumentNullException(nameof(dataManager));
 
-        ECommons.ECommonsMain.Init(pluginInterface, this);
         _pluginInterface = pluginInterface;
         _clientState = clientState;
         _pluginLog = pluginLog;
@@ -89,17 +83,29 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
 
         // Load all trainings from game data
         Trainings = dataManager.GetExcelSheet<GcArmyTraining>()
-            ?.Where(x => x.RowId > 0 && x.RowId != 7)
+            ?.Where(x => x.RowId > 0)
             .Select(x => new Training
             {
                 RowId = x.RowId,
                 Name = x.Name.ToString(),
                 PhysicalGained = x.PhysicalBonus,
                 MentalGained = x.MentalBonus,
-                TacticalGained = x.TacticalBonus
+                TacticalGained = x.TacticalBonus,
+                Experience = x.Experience
             }).ToList().AsReadOnly() ?? new List<Training>().AsReadOnly();
 
-        _mainWindow = new MainWindow(this, pluginLog, addonLifecycle, gameGui);
+        foreach (var job in dataManager.GetExcelSheet<ClassJob>().Where(row => row.RowId > 0))
+        {
+            AddAffinity(new MissionAffinity(job.Name.ToString(), Job: job.RowId));
+            AddAffinity(new MissionAffinity(job.NameFemale.ToString(), Job: job.RowId));
+        }
+        foreach (var race in dataManager.GetExcelSheet<Lumina.Excel.Sheets.Race>().Where(row => row.RowId > 0))
+        {
+            AddAffinity(new MissionAffinity(race.Masculine.ToString(), Race: (Solver.Race)race.RowId));
+            AddAffinity(new MissionAffinity(race.Feminine.ToString(), Race: (Solver.Race)race.RowId));
+        }
+
+        _mainWindow = new MainWindow(this, pluginLog, addonLifecycle);
         _windowSystem.AddWindow(_mainWindow);
 
         // Register command
@@ -128,12 +134,19 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     private void ResetCharacterSpecificData(int type, int code)
     {
         _squadronState = null;
+        _lastMissionSelection = null;
         CurrentSquadronMissionResults = null;
         AvailableMissions = new List<SquadronMission>();
     }
 
-    private unsafe void UpdateSquadronState(AddonEvent type, AddonArgs args)
+    private unsafe void UpdateSquadronState(AddonEvent type, AddonArgs args) =>
+        ReadSquadronState((AtkUnitBase*)args.Addon.Address);
+
+    private unsafe void ReadSquadronState(AtkUnitBase* memberList)
     {
+        if (memberList == null || memberList->AtkValues == null)
+            return;
+
         _pluginLog.Information("Updating squadron state...");
 
         var gcArmyManager = GcArmyManager.Instance();
@@ -180,31 +193,21 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
             for (int z = 0; z < memberCount && z < 8; z++)
             {
                 var nameIndex = 6 + z * 15;
-                var n = (AtkUnitBase*)args.Addon.Address;
-                var n2 = n->AtkValues[nameIndex];
-                if (n2.Type == ValueType.String)
+                if (nameIndex + 9 >= memberList->AtkValuesCount)
+                    break;
+
+                var n2 = memberList->AtkValues[nameIndex];
+                if (n2.Type == AtkValueType.String)
                 {
                     if (n2.GetValueAsString() == name)
                     {
-                        physical = n->AtkValues[13 + z * 15].Int;
-                        mental = n->AtkValues[14 + z * 15].Int;
-                        tactical = n->AtkValues[15 + z * 15].Int;
+                        physical = memberList->AtkValues[13 + z * 15].Int;
+                        mental = memberList->AtkValues[14 + z * 15].Int;
+                        tactical = memberList->AtkValues[15 + z * 15].Int;
                         break;
                     }
                 }
             }
-
-            _pluginLog.Debug($"""
-                {MemoryHelper.ReadRaw((nint)member, 85).ToHexString()}
-                Member {i}
-                {name}
-                Level {member->Level}
-                ClassJob {(Job)member->ClassJob}
-                Physical {physical}
-                Mental {mental}
-                Tactical {tactical}
-                Experience {member->Experience}
-                """);
 
             members.Add(SquadronMember.Create(
                 name,
@@ -219,18 +222,21 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
                 (byte)physical,
                 (byte)mental,
                 (byte)tactical
-            ));
+            ) with { Chemistry = ReadChemistry(member) });
         }
 
-        // Read bonus attributes
+        // GcArmyProgress.Unknown1 is the bonus cap for this progression row.
+        var progress = _dataManager.GetExcelSheet<GcArmyProgress>()?.GetRowOrDefault(gcArmyManager->Data->Progress);
+        int currentTotal = gcArmyManager->Data->BonusPhysical + gcArmyManager->Data->BonusMental + gcArmyManager->Data->BonusTactical;
         var bonus = new BonusAttributes
         {
             PhysicalAbility = gcArmyManager->Data->BonusPhysical,
             MentalAbility = gcArmyManager->Data->BonusMental,
             TacticalAbility = gcArmyManager->Data->BonusTactical,
-            Cap = 0
+            Cap = Math.Max(currentTotal, progress?.Unknown1 ?? currentTotal)
         };
 
+        _pluginLog.Information($"Squadron bonus: {bonus} ({bonus.Total}/{bonus.Cap})");
         _squadronState = new SquadronState
         {
             Members = members.AsReadOnly(),
@@ -238,7 +244,50 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
             CurrentTraining = 0
         };
 
-        RecalculateMissionResults();
+        CurrentSquadronMissionResults = null;
+    }
+
+    private void AddAffinity(MissionAffinity affinity)
+    {
+        if (!string.IsNullOrWhiteSpace(affinity.Name))
+            _affinities.TryAdd(affinity.Name, affinity);
+    }
+
+    private unsafe SquadronChemistry? ReadChemistry(FFXIVClientStructs.FFXIV.Client.Game.GcArmyMember* member)
+    {
+        if (member->ActiveTrait == 0)
+            return null;
+
+        var trait = _dataManager.GetExcelSheet<GcArmyExpeditionTrait>().GetRowOrDefault(member->ActiveTrait);
+        var condition = _dataManager.GetExcelSheet<GcArmyExpeditionTraitCond>().GetRowOrDefault(member->ActiveTraitCond);
+        // API 15 exposes the active trait and condition, but not its zero-based value tier.
+        const int activeTraitTierOffset = 0x21;
+        int tier = ((byte*)member)[activeTraitTierOffset];
+        if (trait is not { } row || condition is not { } conditionRow || tier > 4)
+            return null;
+
+        int[] values = [row.Unknown1, row.Unknown2, row.Unknown3, row.Unknown4, row.Unknown5];
+        int[] chances = [row.Unknown6, row.Unknown7, row.Unknown8, row.Unknown9, row.Unknown10];
+        return new SquadronChemistry(member->ActiveTrait, member->ActiveTraitCond, values[tier], chances[tier],
+            conditionRow.Unknown0.ToString(), row.Unknown0.ToString());
+    }
+
+    private unsafe MissionAffinity[] ReadAffinities(AtkUnitBase* unit)
+    {
+        // These text nodes contain the three current mission affinity labels.
+        var affinities = new List<MissionAffinity>(3);
+        for (uint id = 27; id <= 29; id++)
+        {
+            var text = unit->GetTextNodeById(id);
+            if (text == null || !text->AtkResNode.IsVisible())
+                continue;
+
+            var label = text->NodeText.ToString().Trim();
+            if (_affinities.TryGetValue(label, out var affinity) &&
+                !affinities.Any(existing => existing.Job == affinity.Job && existing.Race == affinity.Race))
+                affinities.Add(affinity);
+        }
+        return affinities.ToArray();
     }
 
     private unsafe void UpdateExpeditionState(AddonEvent type, AddonArgs args)
@@ -257,8 +306,8 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         AvailableMissions = _allMissions.ToList();
 
         // Reset last selected mission to force recalculation
-        _lastSelectedMissionRow = -1;
-        RecalculateMissionResults();
+        _lastMissionSelection = null;
+        CurrentSquadronMissionResults = null;
     }
 
     private unsafe void CheckForMissionChange(AddonEvent type, AddonArgs args)
@@ -267,22 +316,27 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         if (agent == null)
             return;
 
-        var currentMissionId = Utils.SelectedMission;
-
-        if (agent->SelectedRow != _lastSelectedMissionRow)
+        var selection = (agent->SelectedTab, agent->SelectedRow, Utils.SelectedMission);
+        if (selection != _lastMissionSelection)
         {
-            _lastSelectedMissionRow = agent->SelectedRow;
-            _waitingForCorrectRequiredAttrs = true;
-            _waitingMissionId = currentMissionId;
-            RecalculateMissionResults();
-            return;
+            _lastMissionSelection = selection;
+            CurrentSquadronMissionResults = null;
         }
 
-        if (_waitingForCorrectRequiredAttrs && _waitingMissionId == currentMissionId)
+        // A developer reload can happen with both native windows already open.
+        if (AvailableMissions.Count == 0)
+            AvailableMissions = _allMissions.ToList();
+        if (_squadronState == null)
         {
-            RecalculateMissionResults();
+            var memberList = _gameGui.GetAddonByName("GcArmyMemberList", 1);
+            if (memberList.Address != nint.Zero)
+                ReadSquadronState((AtkUnitBase*)memberList.Address);
         }
+
+        // The addon can refresh its requirements after the agent changes selection.
+        RecalculateMissionResults();
     }
+
     private unsafe void RecalculateMissionResults()
     {
         if (_squadronState == null || AvailableMissions.Count == 0)
@@ -292,45 +346,48 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         var selectedMission = AvailableMissions.FirstOrDefault(x => x.Id == missionId);
         if (selectedMission == null)
             return;
-        if (!TryReadRequiredAttributesFromUld(out var required))
-        {
-            _waitingForCorrectRequiredAttrs = true;
-            _waitingMissionId = selectedMission.Id;
+        var unit = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyExpedition", 1).Address;
+        if (unit == null || !unit->IsVisible || !TryReadRequiredAttributesFromUld(unit, out var required))
             return;
-        }
 
-       var idx = FindMatchingIndex(selectedMission.PossibleAttributes, required);
+        var affinities = ReadAffinities(unit);
+        var previous = CurrentSquadronMissionResults;
+        if (previous != null && previous.Mission.Id == missionId &&
+            previous.MissionAttributes.PhysicalAbility == required.PhysicalAbility &&
+            previous.MissionAttributes.MentalAbility == required.MentalAbility &&
+            previous.MissionAttributes.TacticalAbility == required.TacticalAbility &&
+            previous.Affinities.SequenceEqual(affinities))
+            return;
+
+        var idx = FindMatchingIndex(selectedMission.PossibleAttributes, required);
         if (idx < 0)
         {
-            _waitingForCorrectRequiredAttrs = true;
-            _waitingMissionId = selectedMission.Id;
+            CurrentSquadronMissionResults = null;
             return;
         }
-
-        _waitingForCorrectRequiredAttrs = false;
-        _waitingMissionId = -1;
 
         var missionAttributes = selectedMission.PossibleAttributes[idx];
-
-        if (CurrentSquadronMissionResults != null &&
-            CurrentSquadronMissionResults.Mission.Id == selectedMission.Id &&
-            CurrentSquadronMissionResults.MissionAttributes.PhysicalAbility == missionAttributes.PhysicalAbility &&
-            CurrentSquadronMissionResults.MissionAttributes.MentalAbility == missionAttributes.MentalAbility &&
-            CurrentSquadronMissionResults.MissionAttributes.TacticalAbility == missionAttributes.TacticalAbility &&
-            CurrentSquadronMissionResults.TaskResult != null &&
-            !CurrentSquadronMissionResults.TaskResult.IsCompleted)
-        {
-            return;
-        }
-
+        var squadronState = _squadronState;
+        _pluginLog.Information($"Matched mission {selectedMission.Id}: {selectedMission.Name} ({required.PhysicalAbility}/{required.MentalAbility}/{required.TacticalAbility})");
         CurrentSquadronMissionResults = new MissionResults
         {
             Mission = selectedMission,
             MissionAttributes = missionAttributes,
+            Affinities = affinities,
             TaskResult = Task.Run(() =>
             {
-                var solver = new SquadronSolver(_pluginLog, _squadronState, Trainings);
-                return solver.Calculate(selectedMission, missionAttributes);
+                var solver = new SquadronSolver(_pluginLog, squadronState, Trainings);
+                var results = solver.Calculate(selectedMission, missionAttributes, affinities);
+                if (results.Results.Count > 0)
+                {
+                    var best = results.Results[0];
+                    _pluginLog.Information($"Mission {selectedMission.Id}: {results.Results.Count} viable results, {best.Trainings.Count} training(s), " +
+                        $"{best.PhysicalAbility}/{best.MentalAbility}/{best.TacticalAbility}, " +
+                        $"affinity [{string.Join(", ", best.AffinityHits.Select(a => a.Name))}] / [{string.Join(", ", affinities.Select(a => a.Name))}], " +
+                        $"level {best.TotalLevel}, chemistry [{string.Join("; ", best.ActiveTraits.Select(t =>
+                            $"{t.Member.Name}: {t.Trait.Describe(t.Value, t.Chance)} ({t.Chance}%, enhanced={t.Enhanced})"))}]");
+                }
+                return results;
             })
         };
     }
@@ -348,152 +405,40 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         }
         return -1;
     }
-    private unsafe bool TryGetExpeditionUnit(out AtkUnitBase* unit)
+    private static unsafe bool TryReadRequiredAttributesFromUld(AtkUnitBase* unit, out Attributes required)
     {
-        unit = null;
-
-        var addon = _gameGui.GetAddonByName("GcArmyExpedition", 1);
-        if (addon == null || addon.Address == nint.Zero)
-            return false;
-
-        unit = (AtkUnitBase*)addon.Address;
-        return unit != null && unit->IsVisible;
-    }
-
-    /// <summary>
-    /// Reads required attributes from:
-    /// root NodeList[16] (required attrs container component)
-    ///  - inside: NodeList[2]/[4]/[6] (P/M/T component nodes)
-    ///    - inside each: NodeList[2] (text node holding the number)
-    /// </summary>
-    private unsafe bool TryReadRequiredAttributesFromUld(out Attributes required)
-    {
-        required = new Attributes
-        {
-            PhysicalAbility = 0,
-            MentalAbility = 0,
-            TacticalAbility = 0
-        };
-
-        if (!TryGetExpeditionUnit(out var unit))
-        {
-            _pluginLog.Warning("[Squadronista] GcArmyExpedition unit not visible");
-            return false;
-        }
-
-        var rootList = unit->UldManager.NodeList;
-        var rootCount = unit->UldManager.NodeListCount;
-        var containerNode = rootList[16];
-
-        var containerComp = (AtkComponentNode*)containerNode;
-        if (containerComp->Component == null)
-            return false;
-
-        var contUld = containerComp->Component->UldManager;
-        var contList = contUld.NodeList;
-        var contCount = contUld.NodeListCount;
-
-        if (contList == null || contCount <= 0)
-            return false;
-
-        // Helper to fetch attribute component at index (2/4/6)
-        AtkComponentNode* GetAttrComp(int idx, string label)
-        {
-            var node = contList[idx];
-            if (node == null)
-                return null;
-
-            var comp = (AtkComponentNode*)node;
-            if (comp->Component == null)
-                return null;
-
-            return comp;
-        }
-
-        var physComp = GetAttrComp(4, "Physical"); // NodeId=2
-        var mentComp = GetAttrComp(2, "Mental");   // NodeId=4
-        var tacComp = GetAttrComp(0, "Tactical"); // NodeId=6
-
-        if (physComp == null || mentComp == null || tacComp == null)
-            return false;
-
-        int ReadValueFromAttrComponent(AtkComponentNode* attrComp, string label)
-        {
-            if (attrComp == null || attrComp->Component == null)
-                return 0;
-
-            var uld = attrComp->Component->UldManager;
-            var list = uld.NodeList;
-            var count = uld.NodeListCount;
-
-            if (list == null || count <= 0)
-                return 0;
-
-            var start = list[0];
-            if (start == null)
-                return 0;
-
-            var value = FindFirstDigitTextInSubtree(start, out var raw);
-            _pluginLog.Debug($"[Squadronista] {label} parsed={value} raw='{raw}'");
-
-            return value;
-        }
-
-        int p = ReadValueFromAttrComponent(physComp, "Physical");
-        int m = ReadValueFromAttrComponent(mentComp, "Mental");
-        int t = ReadValueFromAttrComponent(tacComp, "Tactical");
-
-        _pluginLog.Information($"[Squadronista] Required attrs read: {p}/{m}/{t}");
-
-        if (p <= 0 && m <= 0 && t <= 0)
+        required = default!;
+        // The expedition's "ideal strength" container holds the three requirement values.
+        var container = unit->GetComponentByNodeId(40);
+        if (container == null ||
+            !TryReadRequirement(container, 2, out var physical) ||
+            !TryReadRequirement(container, 4, out var mental) ||
+            !TryReadRequirement(container, 6, out var tactical) ||
+            (physical == 0 && mental == 0 && tactical == 0))
             return false;
 
         required = new Attributes
         {
-            PhysicalAbility = p,
-            MentalAbility = m,
-            TacticalAbility = t
+            PhysicalAbility = physical,
+            MentalAbility = mental,
+            TacticalAbility = tactical
         };
-
         return true;
     }
-    private unsafe int FindFirstDigitTextInSubtree(AtkResNode* start, out string raw)
+
+    private static unsafe bool TryReadRequirement(AtkComponentBase* container, uint nodeId, out int value)
     {
-        raw = string.Empty;
-        if (start == null)
-            return 0;
+        value = 0;
+        var attribute = container->UldManager.SearchNodeById(nodeId);
+        var component = attribute == null ? null : attribute->GetAsAtkComponentNode();
+        if (component == null || component->Component == null)
+            return false;
 
-        var visited = new HashSet<nint>();
-        var stack = new Stack<nint>();
-        stack.Push((nint)start);
-
-        while (stack.Count > 0)
-        {
-            var addr = stack.Pop();
-            if (addr == nint.Zero)
-                continue;
-
-            if (!visited.Add(addr))
-                continue;
-
-            var n = (AtkResNode*)addr;
-            var t = (AtkTextNode*)n;
-            var s = t->NodeText.ToString();
-
-            if (!string.IsNullOrWhiteSpace(s) && s.Any(char.IsDigit))
-            {
-                raw = s;
-                var digits = new string(s.Where(char.IsDigit).ToArray());
-                return int.TryParse(digits, out var v) ? v : 0;
-            }
-
-            if (n->ChildNode != null) stack.Push((nint)n->ChildNode);
-            if (n->NextSiblingNode != null) stack.Push((nint)n->NextSiblingNode);
-            if (n->PrevSiblingNode != null) stack.Push((nint)n->PrevSiblingNode);
-        }
-
-        return 0;
+        var node = component->Component->UldManager.SearchNodeById(2);
+        var text = node == null ? null : node->GetAsAtkTextNode();
+        return text != null && int.TryParse(text->NodeText.ToString(), out value);
     }
+
     public SquadronState? GetSquadronState() => _squadronState;
 
     public void Dispose()
@@ -507,13 +452,14 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         _addonLifecycle.UnregisterListener(UpdateSquadronState);
         _addonLifecycle.UnregisterListener(UpdateExpeditionState);
         _addonLifecycle.UnregisterListener(CheckForMissionChange);
-        ECommonsMain.Dispose();
+        _mainWindow.Dispose();
     }
 
     public class MissionResults
     {
         public required SquadronMission Mission { get; init; }
         public required Attributes MissionAttributes { get; set; }
+        public required IReadOnlyList<MissionAffinity> Affinities { get; init; }
         public Task<SquadronSolver.CalculationResults>? TaskResult { get; init; }
     }
 }

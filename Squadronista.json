@@ -10,10 +10,10 @@
     "grand company",
     "missions"
   ],
-  "DalamudApiLevel": 14,
+  "DalamudApiLevel": 15,
   "LoadPriority": 0,
   "CanUnloadAsync": false,
   "RepoUrl": "https://github.com/VeraNala/Squadronista",
-  "AssemblyVersion": "1.0.0.0",
+  "AssemblyVersion": "1.0.0.4",
   "Changelog": ""
 }
