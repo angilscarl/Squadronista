@@ -38,6 +38,13 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     public MissionResults? CurrentSquadronMissionResults { get; private set; }
     private SquadronState? _squadronState;
     private (int Tab, int Row, int MissionId)? _lastMissionSelection;
+    private IReadOnlyList<SquadronMember>? _pendingMemberSelection;
+
+    private const int MemberListStride = 15;
+    private const int MemberListStatusOffset = 5;
+    private const int MemberListNameOffset = 6;
+    private const int MemberStatusIdle = 1;
+    private const int MemberStatusSelected = 3;
 
     public SquadronistaPlugin(
         IDalamudPluginInterface pluginInterface,
@@ -135,6 +142,7 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     {
         _squadronState = null;
         _lastMissionSelection = null;
+        _pendingMemberSelection = null;
         CurrentSquadronMissionResults = null;
         AvailableMissions = new List<SquadronMission>();
     }
@@ -245,6 +253,9 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         };
 
         CurrentSquadronMissionResults = null;
+
+        if (_pendingMemberSelection is { } pending && memberList->IsVisible)
+            ApplyMemberSelection(memberList, pending);
     }
 
     private void AddAffinity(MissionAffinity affinity)
@@ -440,6 +451,122 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     }
 
     public SquadronState? GetSquadronState() => _squadronState;
+
+    public void ClearPendingMemberSelection() => _pendingMemberSelection = null;
+
+    public unsafe bool AreMembersSelected(IReadOnlyList<SquadronMember> members)
+    {
+        var memberList = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
+        if (memberList == null || !memberList->IsVisible)
+            return false;
+
+        var targetNames = new HashSet<string>(members.Select(m => m.Name), StringComparer.Ordinal);
+        var entries = ReadMemberListEntries(memberList);
+        int selectedTotal = 0;
+        int selectedTargets = 0;
+        foreach (var (_, name, status) in entries)
+        {
+            if (status != MemberStatusSelected)
+                continue;
+            selectedTotal++;
+            if (targetNames.Contains(name))
+                selectedTargets++;
+        }
+
+        return selectedTotal == targetNames.Count && selectedTargets == targetNames.Count;
+    }
+
+    public unsafe void SelectRecommendedMembers(IReadOnlyList<SquadronMember> members)
+    {
+        var memberList = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
+        if (memberList == null || !memberList->IsVisible)
+        {
+            var expedition = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyExpedition", 1).Address;
+            if (expedition == null || !expedition->IsVisible)
+                return;
+
+            _pendingMemberSelection = members.ToArray();
+            var openArgs = stackalloc AtkValue[6];
+            openArgs[0] = new AtkValue { Type = AtkValueType.Int, Int = 13 };
+            for (var i = 1; i < 6; i++)
+                openArgs[i] = new AtkValue { Type = AtkValueType.Int, Int = 0 };
+            expedition->FireCallback(6U, openArgs, false);
+            return;
+        }
+
+        ApplyMemberSelection(memberList, members);
+    }
+
+    private unsafe List<(int Index, string Name, int Status)> ReadMemberListEntries(AtkUnitBase* memberList)
+    {
+        var entries = new List<(int Index, string Name, int Status)>(8);
+        if (memberList == null || memberList->AtkValues == null)
+            return entries;
+
+        for (int z = 0; z < 8; z++)
+        {
+            var statusIndex = MemberListStatusOffset + z * MemberListStride;
+            var nameIndex = MemberListNameOffset + z * MemberListStride;
+            if (nameIndex >= memberList->AtkValuesCount)
+                break;
+
+            var nameValue = memberList->AtkValues[nameIndex];
+            if (nameValue.Type != AtkValueType.String)
+                continue;
+
+            var name = nameValue.GetValueAsString();
+            if (string.IsNullOrEmpty(name))
+                continue;
+
+            entries.Add((z, name, memberList->AtkValues[statusIndex].Int));
+        }
+
+        return entries;
+    }
+
+    private unsafe void ApplyMemberSelection(AtkUnitBase* memberList, IReadOnlyList<SquadronMember> members)
+    {
+        var targetNames = new HashSet<string>(members.Select(m => m.Name), StringComparer.Ordinal);
+        var entries = ReadMemberListEntries(memberList);
+        var toDeselect = new List<int>();
+        var toSelect = new List<int>();
+        int selectedCount = 0;
+
+        foreach (var (index, name, status) in entries)
+        {
+            if (status == MemberStatusSelected)
+            {
+                selectedCount++;
+                if (!targetNames.Contains(name))
+                    toDeselect.Add(index);
+            }
+            else if (status == MemberStatusIdle && targetNames.Contains(name))
+            {
+                toSelect.Add(index);
+            }
+        }
+
+        if (selectedCount - toDeselect.Count + toSelect.Count > 4)
+        {
+            _pluginLog.Warning("Aborted member selection: resulting squad size exceeds 4.");
+            return;
+        }
+
+        foreach (var index in toDeselect)
+            ToggleMemberSlot(memberList, index);
+        foreach (var index in toSelect)
+            ToggleMemberSlot(memberList, index);
+
+        _pendingMemberSelection = null;
+    }
+
+    private static unsafe void ToggleMemberSlot(AtkUnitBase* memberList, int index)
+    {
+        var atkValues = stackalloc AtkValue[2];
+        atkValues[0] = new AtkValue { Type = AtkValueType.Int, Int = 11 };
+        atkValues[1] = new AtkValue { Type = AtkValueType.Int, Int = index };
+        memberList->FireCallback(2U, atkValues, true);
+    }
 
     public void Dispose()
     {

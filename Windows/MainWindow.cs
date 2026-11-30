@@ -65,7 +65,11 @@ internal sealed class MainWindow : Window, IDisposable
         addon->AtkUnitBase.FireCallback(6U, atkValues, false);
     }
 
-    private void ExpeditionPreFinalize(AddonEvent type, AddonArgs args) => IsOpen = false;
+    private void ExpeditionPreFinalize(AddonEvent type, AddonArgs args)
+    {
+        IsOpen = false;
+        _plugin.ClearPendingMemberSelection();
+    }
 
     private unsafe void ExpeditionPostUpdate(AddonEvent type, AddonArgs args)
     {
@@ -127,7 +131,7 @@ internal sealed class MainWindow : Window, IDisposable
         }
     }
 
-    private static void DrawCalculationResult(BonusAttributes bonus, SquadronistaPlugin.MissionResults missionResults, SquadronSolver.CalculationResults calculationResults)
+    private void DrawCalculationResult(BonusAttributes bonus, SquadronistaPlugin.MissionResults missionResults, SquadronSolver.CalculationResults calculationResults)
     {
         var bestResult = calculationResults.Results.FirstOrDefault();
         if (bestResult == null)
@@ -155,6 +159,12 @@ internal sealed class MainWindow : Window, IDisposable
         {
             ImGui.Text($"{trainingCount} training{(trainingCount > 1 ? "s" : "")}");
         }
+
+        var alreadySelected = _plugin.AreMembersSelected(bestResult.Members);
+        ImGui.BeginDisabled(alreadySelected);
+        if (ImGui.Button(alreadySelected ? "已选中推荐队员" : "一键选择推荐队员"))
+            _plugin.SelectRecommendedMembers(bestResult.Members);
+        ImGui.EndDisabled();
 
         // Display squad members header
         if (missionResults.Affinities.Count > 0)

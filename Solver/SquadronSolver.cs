@@ -33,16 +33,19 @@ public sealed class SquadronSolver
       IsFlaggedMission = mission.IsFlaggedMission
     };
     
-    int requiredMatchingStats = mission.IsFlaggedMission ? 3 : 2;
-    results.Results.AddRange(SolveFor(mission, missionAttributes, requiredMatchingStats, affinities)
-      .OrderByDescending(x => x.AffinityHits.Count)
+    var candidates = SolveFor(mission, missionAttributes, 3, affinities).ToList();
+    if (candidates.Count == 0 && !mission.IsFlaggedMission)
+      candidates = SolveFor(mission, missionAttributes, 2, affinities).ToList();
+
+    results.Results.AddRange(candidates
+      .OrderByDescending(x => x.MatchingAttributes)
+      .ThenByDescending(x => x.AffinityHits.Count)
       .ThenBy(x => x.TotalLevel)
       .ThenByDescending(x => x.ActiveTraits.Count(t => t.Trait.IsLevelCondition && t.ConditionMet))
       .ThenByDescending(x => x.ActiveTraits.Count)
       .ThenByDescending(x => x.ActiveTraits.Sum(t => t.Chance))
       .ThenByDescending(x => x.ActiveTraits.Sum(t => t.Trait.RewardWeight))
-      .ThenByDescending(x => x.ActiveTraits.Sum(t => t.Value))
-      .ThenByDescending(x => x.MatchingAttributes));
+      .ThenByDescending(x => x.ActiveTraits.Sum(t => t.Value)));
     
     return results;
   }
