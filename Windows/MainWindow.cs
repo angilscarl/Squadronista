@@ -161,10 +161,14 @@ internal sealed class MainWindow : Window, IDisposable
         }
 
         var alreadySelected = _plugin.AreMembersSelected(bestResult.Members);
-        ImGui.BeginDisabled(alreadySelected);
+        ImGui.BeginDisabled(alreadySelected || _plugin.IsSelectingMembers);
         if (ImGui.Button(alreadySelected ? "已选中推荐队员" : "一键选择推荐队员"))
             _plugin.SelectRecommendedMembers(bestResult.Members);
         ImGui.EndDisabled();
+        if (_plugin.IsSelectingMembers)
+            ImGui.TextUnformatted("Updating squadron lineup...");
+        if (_plugin.MemberSelectionError is { } error)
+            ImGui.TextWrapped(error);
 
         // Display squad members header
         if (missionResults.Affinities.Count > 0)

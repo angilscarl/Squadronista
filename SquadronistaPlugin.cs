@@ -38,11 +38,27 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     public MissionResults? CurrentSquadronMissionResults { get; private set; }
     private SquadronState? _squadronState;
     private (int Tab, int Row, int MissionId)? _lastMissionSelection;
-    private IReadOnlyList<SquadronMember>? _pendingMemberSelection;
+    private MemberSelection? _pendingMemberSelection;
+    private long _nextRosterRead;
+
+    private sealed record MemberSelection(HashSet<string> Targets, nint Expedition, int MissionId, long Deadline)
+    {
+        public (int Index, string Name, int ExpectedStatus)? Awaiting { get; set; }
+    }
+
+    private readonly record struct MemberListEntry(int Index, string Name, int RawStatus)
+    {
+        public int Status => RawStatus & MemberStatusMask;
+    }
+
+    public bool IsSelectingMembers => _pendingMemberSelection != null;
+    public string? MemberSelectionError { get; private set; }
 
     private const int MemberListStride = 15;
     private const int MemberListStatusOffset = 5;
     private const int MemberListNameOffset = 6;
+    // Higher bits include mission affinity UI flags. Only the low nibble describes selection.
+    private const int MemberStatusMask = 0xF;
     private const int MemberStatusIdle = 1;
     private const int MemberStatusSelected = 3;
 
@@ -130,6 +146,7 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         _clientState.Logout += ResetCharacterSpecificData;
 
         _addonLifecycle.RegisterListener(AddonEvent.PostSetup, "GcArmyMemberList", UpdateSquadronState);
+        _addonLifecycle.RegisterListener(AddonEvent.PostRefresh, "GcArmyMemberList", UpdateSquadronState);
         _addonLifecycle.RegisterListener(AddonEvent.PostSetup, "GcArmyExpedition", UpdateExpeditionState);
         _addonLifecycle.RegisterListener(AddonEvent.PostUpdate, "GcArmyExpedition", CheckForMissionChange);
     }
@@ -142,20 +159,17 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
     {
         _squadronState = null;
         _lastMissionSelection = null;
-        _pendingMemberSelection = null;
+        ClearPendingMemberSelection();
         CurrentSquadronMissionResults = null;
         AvailableMissions = new List<SquadronMission>();
     }
 
-    private unsafe void UpdateSquadronState(AddonEvent type, AddonArgs args) =>
-        ReadSquadronState((AtkUnitBase*)args.Addon.Address);
+    private void UpdateSquadronState(AddonEvent type, AddonArgs args) => _nextRosterRead = 0;
 
     private unsafe void ReadSquadronState(AtkUnitBase* memberList)
     {
         if (memberList == null || memberList->AtkValues == null)
             return;
-
-        _pluginLog.Information("Updating squadron state...");
 
         var gcArmyManager = GcArmyManager.Instance();
         if (gcArmyManager == null)
@@ -173,7 +187,6 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         // Read squadron members
         var members = new List<SquadronMember>();
         var memberCount = gcArmyManager->GetMemberCount();
-        _pluginLog.Debug($"Found {memberCount} squadron members");
 
         for (uint i = 0; i < memberCount && i < 8; i++)
         {
@@ -197,6 +210,7 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
             var physical = 0;
             var mental = 0;
             var tactical = 0;
+            bool found = false;
 
             for (int z = 0; z < memberCount && z < 8; z++)
             {
@@ -209,6 +223,13 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
                 {
                     if (n2.GetValueAsString() == name)
                     {
+                        var status = memberList->AtkValues[MemberListStatusOffset + z * MemberListStride];
+                        if (status.Type != AtkValueType.Int ||
+                            memberList->AtkValues[13 + z * 15].Type != AtkValueType.Int ||
+                            memberList->AtkValues[14 + z * 15].Type != AtkValueType.Int ||
+                            memberList->AtkValues[15 + z * 15].Type != AtkValueType.Int)
+                            return;
+                        found = true;
                         physical = memberList->AtkValues[13 + z * 15].Int;
                         mental = memberList->AtkValues[14 + z * 15].Int;
                         tactical = memberList->AtkValues[15 + z * 15].Int;
@@ -216,6 +237,9 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
                     }
                 }
             }
+
+            if (!found)
+                return; // The addon and manager can update on different frames.
 
             members.Add(SquadronMember.Create(
                 name,
@@ -244,6 +268,13 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
             Cap = Math.Max(currentTotal, progress?.Unknown1 ?? currentTotal)
         };
 
+        if (_squadronState is { } current && current.Bonus == bonus &&
+            current.Members.Count == members.Count && current.Members.Zip(members).All(pair =>
+                (pair.First with { GrowthParams = null }) == (pair.Second with { GrowthParams = null })))
+            return;
+
+        if (_squadronState != null && IsSelectingMembers)
+            FailSelection("Squadron data changed. Select the refreshed recommendation.");
         _pluginLog.Information($"Squadron bonus: {bonus} ({bonus.Total}/{bonus.Cap})");
         _squadronState = new SquadronState
         {
@@ -254,8 +285,6 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
 
         CurrentSquadronMissionResults = null;
 
-        if (_pendingMemberSelection is { } pending && memberList->IsVisible)
-            ApplyMemberSelection(memberList, pending);
     }
 
     private void AddAffinity(MissionAffinity affinity)
@@ -318,6 +347,9 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
 
         // Reset last selected mission to force recalculation
         _lastMissionSelection = null;
+        _nextRosterRead = 0;
+        _squadronState = null;
+        ClearPendingMemberSelection();
         CurrentSquadronMissionResults = null;
     }
 
@@ -331,18 +363,24 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
         if (selection != _lastMissionSelection)
         {
             _lastMissionSelection = selection;
+            _nextRosterRead = 0;
+            ClearPendingMemberSelection();
             CurrentSquadronMissionResults = null;
         }
 
         // A developer reload can happen with both native windows already open.
         if (AvailableMissions.Count == 0)
             AvailableMissions = _allMissions.ToList();
-        if (_squadronState == null)
+        var memberList = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
+        long now = Environment.TickCount64;
+        if (now >= _nextRosterRead && memberList != null && memberList->IsVisible && memberList->IsReady)
         {
-            var memberList = _gameGui.GetAddonByName("GcArmyMemberList", 1);
-            if (memberList.Address != nint.Zero)
-                ReadSquadronState((AtkUnitBase*)memberList.Address);
+            _nextRosterRead = now + 250;
+            ReadSquadronState(memberList);
         }
+
+        if (_pendingMemberSelection is { } pending)
+            AdvanceMemberSelection((AtkUnitBase*)args.Addon.Address, memberList, pending, now);
 
         // The addon can refresh its requirements after the agent changes selection.
         RecalculateMissionResults();
@@ -452,112 +490,141 @@ public sealed class SquadronistaPlugin : IDalamudPlugin
 
     public SquadronState? GetSquadronState() => _squadronState;
 
-    public void ClearPendingMemberSelection() => _pendingMemberSelection = null;
+    public void ClearPendingMemberSelection()
+    {
+        _pendingMemberSelection = null;
+        MemberSelectionError = null;
+    }
 
     public unsafe bool AreMembersSelected(IReadOnlyList<SquadronMember> members)
     {
-        var memberList = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
-        if (memberList == null || !memberList->IsVisible)
-            return false;
-
-        var targetNames = new HashSet<string>(members.Select(m => m.Name), StringComparer.Ordinal);
-        var entries = ReadMemberListEntries(memberList);
-        int selectedTotal = 0;
-        int selectedTargets = 0;
-        foreach (var (_, name, status) in entries)
-        {
-            if (status != MemberStatusSelected)
-                continue;
-            selectedTotal++;
-            if (targetNames.Contains(name))
-                selectedTargets++;
-        }
-
-        return selectedTotal == targetNames.Count && selectedTargets == targetNames.Count;
+        var list = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
+        return members.Count == 4 && TryReadMemberListEntries(list, out var entries) &&
+            entries.Where(entry => entry.Status == MemberStatusSelected).Select(entry => entry.Name)
+                .ToHashSet(StringComparer.Ordinal).SetEquals(members.Select(member => member.Name));
     }
 
     public unsafe void SelectRecommendedMembers(IReadOnlyList<SquadronMember> members)
     {
-        var memberList = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
-        if (memberList == null || !memberList->IsVisible)
-        {
-            var expedition = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyExpedition", 1).Address;
-            if (expedition == null || !expedition->IsVisible)
-                return;
+        if (IsSelectingMembers)
+            return;
 
-            _pendingMemberSelection = members.ToArray();
-            var openArgs = stackalloc AtkValue[6];
-            openArgs[0] = new AtkValue { Type = AtkValueType.Int, Int = 13 };
-            for (var i = 1; i < 6; i++)
-                openArgs[i] = new AtkValue { Type = AtkValueType.Int, Int = 0 };
-            expedition->FireCallback(6U, openArgs, false);
+        var expedition = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyExpedition", 1).Address;
+        var targets = members.Select(member => member.Name).ToHashSet(StringComparer.Ordinal);
+        var missionId = Utils.SelectedMission;
+        if (expedition == null || !expedition->IsVisible || !expedition->IsReady ||
+            members.Count != 4 || targets.Count != 4 || missionId <= 0 || CurrentSquadronMissionResults?.Mission.Id != missionId)
+        {
+            FailSelection("The expedition or four-member recommendation is unavailable.");
             return;
         }
 
-        ApplyMemberSelection(memberList, members);
+        MemberSelectionError = null;
+        _pendingMemberSelection = new MemberSelection(targets, (nint)expedition, missionId, Environment.TickCount64 + 3000);
+        var list = (AtkUnitBase*)_gameGui.GetAddonByName("GcArmyMemberList", 1).Address;
+        if (list != null && list->IsVisible)
+            return;
+
+        var openArgs = stackalloc AtkValue[6];
+        openArgs[0] = new AtkValue { Type = AtkValueType.Int, Int = 13 };
+        for (var i = 1; i < 6; i++)
+            openArgs[i] = new AtkValue { Type = AtkValueType.Int, Int = 0 };
+        expedition->FireCallback(6U, openArgs, false);
     }
 
-    private unsafe List<(int Index, string Name, int Status)> ReadMemberListEntries(AtkUnitBase* memberList)
+    private static unsafe bool TryReadMemberListEntries(AtkUnitBase* list, out List<MemberListEntry> entries)
     {
-        var entries = new List<(int Index, string Name, int Status)>(8);
-        if (memberList == null || memberList->AtkValues == null)
-            return entries;
+        entries = new List<MemberListEntry>(8);
+        if (list == null || !list->IsVisible || !list->IsReady || list->AtkValues == null ||
+            list->AtkValuesCount <= MemberListNameOffset + 7 * MemberListStride ||
+            list->AtkValues[4].Type != AtkValueType.UInt || list->AtkValues[4].UInt > 8)
+            return false;
 
-        for (int z = 0; z < 8; z++)
+        for (int slot = 0; slot < 8; slot++)
         {
-            var statusIndex = MemberListStatusOffset + z * MemberListStride;
-            var nameIndex = MemberListNameOffset + z * MemberListStride;
-            if (nameIndex >= memberList->AtkValuesCount)
-                break;
-
-            var nameValue = memberList->AtkValues[nameIndex];
-            if (nameValue.Type != AtkValueType.String)
+            var name = list->AtkValues[MemberListNameOffset + slot * MemberListStride];
+            if (name.Type != AtkValueType.String || string.IsNullOrEmpty(name.GetValueAsString()))
                 continue;
 
-            var name = nameValue.GetValueAsString();
-            if (string.IsNullOrEmpty(name))
-                continue;
+            var status = list->AtkValues[MemberListStatusOffset + slot * MemberListStride];
+            if (status.Type != AtkValueType.Int)
+                return false;
 
-            entries.Add((z, name, memberList->AtkValues[statusIndex].Int));
+            entries.Add(new MemberListEntry(slot, name.GetValueAsString(), status.Int));
         }
 
-        return entries;
+        return entries.Count == list->AtkValues[4].UInt &&
+            entries.Select(entry => entry.Name).Distinct(StringComparer.Ordinal).Count() == entries.Count;
     }
 
-    private unsafe void ApplyMemberSelection(AtkUnitBase* memberList, IReadOnlyList<SquadronMember> members)
+    private unsafe void AdvanceMemberSelection(AtkUnitBase* expedition, AtkUnitBase* list, MemberSelection pending, long now)
     {
-        var targetNames = new HashSet<string>(members.Select(m => m.Name), StringComparer.Ordinal);
-        var entries = ReadMemberListEntries(memberList);
-        var toDeselect = new List<int>();
-        var toSelect = new List<int>();
-        int selectedCount = 0;
-
-        foreach (var (index, name, status) in entries)
+        if ((nint)expedition != pending.Expedition || !expedition->IsVisible || Utils.SelectedMission != pending.MissionId)
         {
-            if (status == MemberStatusSelected)
-            {
-                selectedCount++;
-                if (!targetNames.Contains(name))
-                    toDeselect.Add(index);
-            }
-            else if (status == MemberStatusIdle && targetNames.Contains(name))
-            {
-                toSelect.Add(index);
-            }
+            ClearPendingMemberSelection();
+            return;
+        }
+        if (now >= pending.Deadline)
+        {
+            FailSelection("The game did not confirm selection. Try again after the list updates.");
+            return;
+        }
+        if (!TryReadMemberListEntries(list, out var entries))
+            return;
+
+        if (pending.Awaiting is { } waiting)
+        {
+            if (!entries.Any(e => e.Index == waiting.Index && e.Name == waiting.Name && e.Status == waiting.ExpectedStatus))
+                return; // Never repeat a toggle while its outcome is unknown.
+            pending.Awaiting = null;
         }
 
-        if (selectedCount - toDeselect.Count + toSelect.Count > 4)
+        if (entries.Count(e => pending.Targets.Contains(e.Name) && e.Status is MemberStatusIdle or MemberStatusSelected) != 4 ||
+            entries.Any(e => e.Status != MemberStatusSelected && (e.Status & 2) != 0))
         {
-            _pluginLog.Warning("Aborted member selection: resulting squad size exceeds 4.");
+            FailSelection("A recommended member is missing or unavailable, or the list has an unknown selection state.");
             return;
         }
 
-        foreach (var index in toDeselect)
-            ToggleMemberSlot(memberList, index);
-        foreach (var index in toSelect)
-            ToggleMemberSlot(memberList, index);
+        int selectedCount = entries.Count(e => e.Status == MemberStatusSelected);
+        if (selectedCount > 4)
+        {
+            FailSelection("The game reported more than four selected members.");
+            return;
+        }
 
+        int changeTo;
+        var next = entries.Find(e => e.Status == MemberStatusSelected && !pending.Targets.Contains(e.Name));
+        if (next.Name != null)
+            changeTo = MemberStatusIdle;
+        else if (selectedCount < 4)
+        {
+            next = entries.Find(e => e.Status == MemberStatusIdle && pending.Targets.Contains(e.Name));
+            changeTo = MemberStatusSelected;
+        }
+        else
+        {
+            _pluginLog.Information($"Verified selection for mission {pending.MissionId}: {string.Join(", ", pending.Targets)}");
+            ClearPendingMemberSelection();
+            return;
+        }
+
+        if (next.Name == null)
+        {
+            FailSelection("Unable to complete the four-member lineup.");
+            return;
+        }
+
+        pending.Awaiting = (next.Index, next.Name, changeTo);
+        _pluginLog.Debug($"Toggling squadron row {next.Index} ({next.Name}, 0x{next.RawStatus:X}) to {changeTo}");
+        ToggleMemberSlot(list, next.Index);
+    }
+
+    private void FailSelection(string message)
+    {
         _pendingMemberSelection = null;
+        MemberSelectionError = message;
+        _pluginLog.Warning(message);
     }
 
     private static unsafe void ToggleMemberSlot(AtkUnitBase* memberList, int index)
